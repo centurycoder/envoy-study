@@ -1,4 +1,4 @@
-# This version leverages subset, and achived the goal that /v1 goes to 8081 while /v2 goes to 8082
+# Optional comparison: route metadata selects a subset of one cluster.
 static_resources:
   listeners:
   - name: lab1_listener
@@ -45,6 +45,7 @@ static_resources:
   clusters:
   - name: healthy_upstreams
     type: STRICT_DNS
+    dns_lookup_family: V4_ONLY
     connect_timeout: 1s
     lb_subset_config:
       fallback_policy: NO_FALLBACK
@@ -58,9 +59,8 @@ static_resources:
         - endpoint:
             address:
               socket_address:
-                address: ubuntu-2604
-                port_value: 8081
-          load_balancing_weight: 9
+                address: stable
+                port_value: 8080
           metadata:
             filter_metadata:
               envoy.lb:
@@ -69,8 +69,8 @@ static_resources:
         - endpoint:
             address:
               socket_address:
-                address: ubuntu-2604
-                port_value: 8082
+                address: canary
+                port_value: 8080
           load_balancing_weight: 1
           metadata:
             filter_metadata:

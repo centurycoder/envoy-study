@@ -1,0 +1,28 @@
+{
+  "version_info": "fs-eds-1",
+  "type_url": "type.googleapis.com/envoy.config.endpoint.v3.ClusterLoadAssignment",
+  "resources": [
+    {
+      "@type": "type.googleapis.com/envoy.config.endpoint.v3.ClusterLoadAssignment",
+      "cluster_name": "stable_pool",
+      "endpoints": [
+        {
+          "lb_endpoints": [
+            {"endpoint": {"address": {"socket_address": {"address": "STABLE_IP", "port_value": 8080}}}}
+          ]
+        }
+      ]
+    },
+    {
+      "@type": "type.googleapis.com/envoy.config.endpoint.v3.ClusterLoadAssignment",
+      "cluster_name": "canary_pool",
+      "endpoints": [
+        {
+          "lb_endpoints": [
+            {"endpoint": {"address": {"socket_address": {"address": "CANARY_IP", "port_value": 8080}}}}
+          ]
+        }
+      ]
+    }
+  ]
+}

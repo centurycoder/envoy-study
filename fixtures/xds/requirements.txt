@@ -1,0 +1,5 @@
+grpcio==1.83.0
+protobuf==7.34.1
+PyYAML==6.0.3
+typing-extensions==4.15.0
+xds-protos==1.83.0

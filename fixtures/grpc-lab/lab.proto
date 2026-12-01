@@ -1,0 +1,35 @@
+syntax = "proto3";
+
+package envoystudy.lab.v1;
+
+service LabService {
+  rpc GetInfo(InfoRequest) returns (InfoReply);
+  rpc Wait(WaitRequest) returns (WaitReply);
+  rpc Watch(WatchRequest) returns (stream Event);
+}
+
+message InfoRequest {
+  bool reject = 1;
+}
+
+message InfoReply {
+  string service_name = 1;
+}
+
+message WaitRequest {
+  uint32 delay_ms = 1;
+}
+
+message WaitReply {
+  uint32 delay_ms = 1;
+  optional uint32 deadline_budget_ms = 2;
+}
+
+message WatchRequest {
+  uint32 count = 1;
+  uint32 interval_ms = 2;
+}
+
+message Event {
+  uint32 sequence = 1;
+}

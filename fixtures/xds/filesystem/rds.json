@@ -1,0 +1,23 @@
+{
+  "version_info": "fs-rds-1",
+  "type_url": "type.googleapis.com/envoy.config.route.v3.RouteConfiguration",
+  "resources": [
+    {
+      "@type": "type.googleapis.com/envoy.config.route.v3.RouteConfiguration",
+      "name": "lab12_routes",
+      "validate_clusters": false,
+      "virtual_hosts": [
+        {
+          "name": "lab12_backends",
+          "domains": ["*"],
+          "routes": [
+            {
+              "match": {"prefix": "/"},
+              "route": {"cluster": "stable_pool", "cluster_not_found_response_code": "SERVICE_UNAVAILABLE"}
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

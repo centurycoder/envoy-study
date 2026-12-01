@@ -1,0 +1,48 @@
+{
+  "version_info": "fs-lds-1",
+  "type_url": "type.googleapis.com/envoy.config.listener.v3.Listener",
+  "resources": [
+    {
+      "@type": "type.googleapis.com/envoy.config.listener.v3.Listener",
+      "name": "lab12_http",
+      "address": {"socket_address": {"address": "0.0.0.0", "port_value": 8080}},
+      "filter_chains": [
+        {
+          "filters": [
+            {
+              "name": "envoy.filters.network.http_connection_manager",
+              "typed_config": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
+                "stat_prefix": "lab12",
+                "rds": {
+                  "route_config_name": "lab12_routes",
+                  "config_source": {
+                    "resource_api_version": "V3",
+                    "path_config_source": {"path": "/xds/lab12/rds.json", "poll_interval": "1s"}
+                  }
+                },
+                "http_filters": [
+                  {
+                    "name": "envoy.filters.http.router",
+                    "typed_config": {"@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"}
+                  }
+                ],
+                "access_log": [
+                  {
+                    "name": "envoy.access_loggers.stdout",
+                    "typed_config": {
+                      "@type": "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog",
+                      "log_format": {
+                        "text_format_source": {"inline_string": "%RESPONSE_CODE% %RESPONSE_CODE_DETAILS% %RESPONSE_FLAGS% %UPSTREAM_CLUSTER%\n"}
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

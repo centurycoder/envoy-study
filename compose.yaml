@@ -1,0 +1,150 @@
+name: envoy-study
+
+x-app: &app
+  image: python:3.12.12-slim-bookworm
+  volumes:
+    - ./http/http_service.py:/app/http_service.py:ro
+    - ./fixtures:/fixtures:ro
+  healthcheck:
+    test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18080/fault', timeout=1).close()"]
+    interval: 2s
+    timeout: 2s
+    retries: 10
+
+x-proxy: &proxy
+  image: envoyproxy/envoy:v1.40.2
+  profiles: [exercises]
+  # The lab PKI private keys are host-owned (0600). Only lab-owned volumes are mounted.
+  user: '0:0'
+  entrypoint: [envoy]
+  volumes:
+    - ./.state/work:/etc/envoy/study:ro
+    - ./.state/certs:/certs:ro
+    - ./.state/xds:/xds:ro
+
+x-origin: &origin
+  image: python:3.12.12-slim-bookworm
+  profiles: [exercises]
+  volumes:
+    - ./fixtures:/fixtures:ro
+    - ./.state/certs:/certs:ro
+  networks: [default, outside]
+
+services:
+  stable:
+    <<: *app
+    command: [python, -u, /app/http_service.py, --name, stable, --version, '1.0', --bind, 0.0.0.0, --port, '8080', --control-port, '18080']
+    ports: ['127.0.0.1:18081:8080']
+  canary:
+    <<: *app
+    command: [python, -u, /app/http_service.py, --name, canary, --version, '2.0', --bind, 0.0.0.0, --port, '8080', --control-port, '18080']
+    ports: ['127.0.0.1:18082:8080']
+
+  envoy:
+    <<: *proxy
+    command: [-c, /etc/envoy/study/envoy.yaml, --concurrency, '2', --disable-hot-restart]
+    networks: [default, mesh]
+    ports: ['127.0.0.1:8080:8080', '127.0.0.1:8443:8443', '127.0.0.1:10000:10000']
+  sidecar-a:
+    <<: *proxy
+    command: [-c, /etc/envoy/study/sidecar-a.yaml, --concurrency, '2', --disable-hot-restart]
+    networks: [mesh]
+  sidecar-b:
+    <<: *proxy
+    command: [-c, /etc/envoy/study/sidecar-b.yaml, --concurrency, '2', --disable-hot-restart]
+    networks: [mesh]
+  sidecar-c:
+    <<: *proxy
+    command: [-c, /etc/envoy/study/sidecar-c.yaml, --concurrency, '2', --disable-hot-restart]
+    networks: [mesh]
+  egress:
+    <<: *proxy
+    command: [-c, /etc/envoy/study/egress.yaml, --concurrency, '2', --disable-hot-restart]
+    networks: [mesh, outside]
+
+  app-a:
+    <<: *app
+    profiles: [exercises]
+    network_mode: service:sidecar-a
+    command: [python, -u, /app/http_service.py, --name, app-a, --version, '1.0', --port, '8080', --control-port, '18080']
+  app-b:
+    <<: *app
+    profiles: [exercises]
+    network_mode: service:sidecar-b
+    command: [python, -u, /app/http_service.py, --name, app-b, --version, '1.0', --port, '8080', --control-port, '18080']
+  app-c:
+    <<: *app
+    profiles: [exercises]
+    network_mode: service:sidecar-c
+    command: [python, -u, /app/http_service.py, --name, app-c, --version, '1.0', --port, '8080', --control-port, '18080']
+
+  tls-a:
+    <<: *origin
+    command: [python, -u, /fixtures/tls_origin.py, tls-a, partner-a.test]
+  tls-b:
+    <<: *origin
+    command: [python, -u, /fixtures/tls_origin.py, tls-b, partner-b.test]
+  tcp-echo:
+    image: python:3.12.12-slim-bookworm
+    profiles: [exercises]
+    volumes: ['./fixtures:/fixtures:ro']
+    command: [python, -u, /fixtures/tcp_echo.py]
+
+  authz:
+    image: envoy-study-policy:local
+    build: ./fixtures/policy
+    profiles: [exercises]
+    command: [python, -u, authz.py]
+    healthcheck:
+      test: [CMD, python, -c, "import socket; socket.create_connection(('127.0.0.1', 8080), timeout=1).close()"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+  jwks:
+    image: envoy-study-policy:local
+    build: ./fixtures/policy
+    profiles: [exercises]
+    command: [python, -u, jwks.py, serve]
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/.well-known/jwks.json', timeout=1).close()"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+  grpc-lab:
+    build: ./fixtures/grpc-lab
+    profiles: [exercises]
+    ports: ['127.0.0.1:15051:50051']
+    healthcheck:
+      test: [CMD, python, -c, "import socket; socket.create_connection(('127.0.0.1', 50051), timeout=1).close()"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+  xds:
+    image: envoy-study-xds:local
+    build: ./fixtures/xds
+    profiles: [exercises]
+    networks: [default, mesh]
+    volumes: ['./.state/xds-server:/state']
+    ports: ['127.0.0.1:18001:18001']
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18001/health', timeout=1).close()"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+  prometheus:
+    image: prom/prometheus:v3.8.1
+    profiles: [exercises]
+    network_mode: service:envoy
+    volumes: ['./fixtures/prometheus.yaml:/etc/prometheus/prometheus.yml:ro']
+  otel:
+    image: otel/opentelemetry-collector:0.146.1
+    profiles: [exercises]
+    command: [--config=/etc/otelcol/lab.yaml]
+    volumes: ['./fixtures/otel.yaml:/etc/otelcol/lab.yaml:ro']
+    networks: [default, mesh]
+
+networks:
+  mesh:
+    internal: true
+  outside:
+    internal: true

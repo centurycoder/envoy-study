@@ -1,0 +1,32 @@
+{
+  "version_info": "fs-cds-1",
+  "type_url": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+  "resources": [
+    {
+      "@type": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+      "name": "stable_pool",
+      "connect_timeout": "1s",
+      "type": "EDS",
+      "lb_policy": "ROUND_ROBIN",
+      "eds_cluster_config": {
+        "eds_config": {
+          "resource_api_version": "V3",
+          "path_config_source": {"path": "/xds/lab12/eds-stable.json", "poll_interval": "1s"}
+        }
+      }
+    },
+    {
+      "@type": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+      "name": "canary_pool",
+      "connect_timeout": "1s",
+      "type": "EDS",
+      "lb_policy": "ROUND_ROBIN",
+      "eds_cluster_config": {
+        "eds_config": {
+          "resource_api_version": "V3",
+          "path_config_source": {"path": "/xds/lab12/eds-canary.json", "poll_interval": "1s"}
+        }
+      }
+    }
+  ]
+}

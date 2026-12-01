@@ -10,8 +10,13 @@ static_resources:
       - name: envoy.filters.network.http_connection_manager
         typed_config:
           "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
-          # stat_prefix is must
           stat_prefix: ingress_http
+          access_log:
+          - name: envoy.access_loggers.stdout
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+              log_format:
+                text_format: "%REQ(:METHOD)% %REQ(:PATH)% route=%ROUTE_NAME% cluster=%UPSTREAM_CLUSTER% host=%UPSTREAM_HOST% code=%RESPONSE_CODE% flags=%RESPONSE_FLAGS% details=%RESPONSE_CODE_DETAILS%\n"
           http_filters:
           - name: envoy.filters.http.router
             typed_config:
@@ -22,14 +27,18 @@ static_resources:
             - name: local_service
               domains: ["*"]
               routes:
-              - match:
-                  prefix: "/"
+              - name: echo
+                match:
+                  prefix: "/echo/"
                 route:
                   cluster: healthy_upstreams
   clusters:
   - name: healthy_upstreams
     type: STRICT_DNS
     connect_timeout: 1s
+    dns_lookup_family: V4_ONLY
+    dns_refresh_rate: 2s
+    lb_policy: ROUND_ROBIN
     load_assignment:
       cluster_name: healthy_upstreams
       endpoints:
@@ -37,13 +46,13 @@ static_resources:
         - endpoint:
             address:
               socket_address:
-                address: ubuntu-2604
-                port_value: 8081
+                address: stable
+                port_value: 8080
         - endpoint:
             address:
               socket_address:
-                address: ubuntu-2604
-                port_value: 8082
+                address: canary
+                port_value: 8080
 
 admin:
   address:
