@@ -29,9 +29,38 @@ flowchart LR
 
 ## Start here
 
-Install Docker with Compose v2 (`docker compose version`), `curl`, and `jq`. Later labs call out additional tools. Run commands from the repository root. Start the engine (resume Docker Desktop if it's paused), then:
+**Use Docker Engine with the `docker compose` plugin, not the `podman-docker` wrapper.** If `docker` prints `Emulate Docker CLI using podman`, you are using Podman. On Ubuntu 26.04, rootless Podman can also hit a [network cleanup bug](https://bugs.launchpad.net/bugs/2154379) when Compose recreates containers. Use Docker Engine to keep the labs focused on Envoy.
+
+### Ubuntu 26.04 VM
+
+If switching from Podman, stop the old lab containers so they release host ports `18081` and `18082`. If Podman's network cleanup fails and the ports stay occupied, reboot the lab VM after saving your work. Remove only the `podman-docker` shim if installed; you can keep Podman and its data:
 
 ```sh
+sudo apt remove podman-docker
+```
+
+Install Ubuntu's Docker Engine and Compose packages:
+
+```sh
+sudo apt update
+sudo apt install docker.io docker-compose-v2 curl jq
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+```
+
+Log out and back in for the group change. The [`docker` group grants root-equivalent access](https://docs.docker.com/engine/install/linux-postinstall/); only add users you trust with admin access to the VM. If you previously pointed the CLI at Podman, run `unset DOCKER_HOST DOCKER_CONTEXT` in your shell. Docker will pull its own images; switching engines does not remove your repository or `.state/` files.
+
+### macOS
+
+Install and start [Docker Desktop](https://docs.docker.com/desktop/setup/install/mac-install/), which includes Compose. Resume it if paused. Install `curl` and `jq` if they are missing.
+
+### Start the fixtures
+
+From the repository root, confirm `docker version` shows a reachable Docker Engine server and `docker compose version` succeeds. Later labs call out any additional tools.
+
+```sh
+docker version
+docker compose version
 sh lab.sh up
 curl -fsS http://127.0.0.1:18081/echo/hello | jq
 curl -fsS http://127.0.0.1:18082/echo/hello | jq
@@ -66,12 +95,6 @@ sh lab.sh admin '/stats?filter=^(http|cluster|listener)\.'
 ```
 
 If startup fails, check `sh lab.sh compose ps -a` and `sh lab.sh compose logs envoy`. Validation checks schema and extensions; it does not prove DNS, upstream reachability, certificate trust, or routing behavior. If a port is already in use, stop the conflicting local service. These are local-only fixtures, not production services.
-
-**Rootless Podman on Linux:** If `docker` is the Podman wrapper and Compose cannot connect to `podman.sock`, run `systemctl --user start podman.socket` as the same user, without `sudo`. If an older checkout reports an unhealthy backend and its health log shows `SyntaxError` at `import`, update the checkout and recreate only those containers:
-
-```sh
-sh lab.sh compose up -d --force-recreate --wait stable canary
-```
 
 The readiness probe checks the loopback fault controller, not the application `/health` endpoint. An intentional `/health` failure in Lab 4 does not make Compose mark the fixture unready.
 
