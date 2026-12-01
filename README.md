@@ -67,6 +67,14 @@ sh lab.sh admin '/stats?filter=^(http|cluster|listener)\.'
 
 If startup fails, check `sh lab.sh compose ps -a` and `sh lab.sh compose logs envoy`. Validation checks schema and extensions; it does not prove DNS, upstream reachability, certificate trust, or routing behavior. If a port is already in use, stop the conflicting local service. These are local-only fixtures, not production services.
 
+**Rootless Podman on Linux:** If `docker` is the Podman wrapper and Compose cannot connect to `podman.sock`, run `systemctl --user start podman.socket` as the same user, without `sudo`. If an older checkout reports an unhealthy backend and its health log shows `SyntaxError` at `import`, update the checkout and recreate only those containers:
+
+```sh
+sh lab.sh compose up -d --force-recreate --wait stable canary
+```
+
+The readiness probe checks the loopback fault controller, not the application `/health` endpoint. An intentional `/health` failure in Lab 4 does not make Compose mark the fixture unready.
+
 ### Backend fault controls
 
 Change a running backend without editing or rebuilding it. First try each command **directly** against port 18081 so you know what Envoy should receive later.

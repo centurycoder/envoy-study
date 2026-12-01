@@ -1,12 +1,15 @@
 name: envoy-study
 
+# Keep each healthcheck argument free of whitespace for Podman's Docker API.
+x-health-script: &health-script ./fixtures/health.py:/fixtures/health.py:ro
+
 x-app: &app
   image: python:3.12.12-slim-bookworm
   volumes:
     - ./http/http_service.py:/app/http_service.py:ro
     - ./fixtures:/fixtures:ro
   healthcheck:
-    test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18080/fault', timeout=1).close()"]
+    test: [CMD, python, /fixtures/health.py, '18080', /fault]
     interval: 2s
     timeout: 2s
     retries: 10
@@ -95,8 +98,9 @@ services:
     build: ./fixtures/policy
     profiles: [exercises]
     command: [python, -u, authz.py]
+    volumes: [*health-script]
     healthcheck:
-      test: [CMD, python, -c, "import socket; socket.create_connection(('127.0.0.1', 8080), timeout=1).close()"]
+      test: [CMD, python, /fixtures/health.py, '8080']
       interval: 2s
       timeout: 2s
       retries: 10
@@ -105,8 +109,9 @@ services:
     build: ./fixtures/policy
     profiles: [exercises]
     command: [python, -u, jwks.py, serve]
+    volumes: [*health-script]
     healthcheck:
-      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/.well-known/jwks.json', timeout=1).close()"]
+      test: [CMD, python, /fixtures/health.py, '8080', /.well-known/jwks.json]
       interval: 2s
       timeout: 2s
       retries: 10
@@ -114,8 +119,9 @@ services:
     build: ./fixtures/grpc-lab
     profiles: [exercises]
     ports: ['127.0.0.1:15051:50051']
+    volumes: [*health-script]
     healthcheck:
-      test: [CMD, python, -c, "import socket; socket.create_connection(('127.0.0.1', 50051), timeout=1).close()"]
+      test: [CMD, python, /fixtures/health.py, '50051']
       interval: 2s
       timeout: 2s
       retries: 10
@@ -124,10 +130,10 @@ services:
     build: ./fixtures/xds
     profiles: [exercises]
     networks: [default, mesh]
-    volumes: ['./.state/xds-server:/state']
+    volumes: ['./.state/xds-server:/state', *health-script]
     ports: ['127.0.0.1:18001:18001']
     healthcheck:
-      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18001/health', timeout=1).close()"]
+      test: [CMD, python, /fixtures/health.py, '18001', /health]
       interval: 2s
       timeout: 2s
       retries: 10
