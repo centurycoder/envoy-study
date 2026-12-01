@@ -1,11 +1,8 @@
 # Networking labs: TLS, sidecars, egress, and TCP
 
-Run commands from the repository root with Docker Compose, a PEM-capable `curl`, `jq`, and OpenSSL 3 (`openssl version`; use an OpenSSL 3 installation if the system command lacks the client flags below). Python probes run inside the provided containers. Envoy runs v1.40.2; write your own v3 YAML. Save the configs below in `.state/labs/` and keep admin bound to `127.0.0.1:9901` inside each Envoy. In each HTTP connection manager (`envoy.filters.network.http_connection_manager`, `envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager`), use `envoy.filters.http.router` (`envoy.extensions.filters.http.router.v3.Router`) as the final HTTP filter. Aim for a `connect_timeout` of `1s` in these local clusters. Labs 5 and 10 replace the primary Envoy config; Lab 7 extends the App A configuration from Lab 6.
+Run commands from the repository root with Docker Compose, a PEM-capable `curl`, `jq`, and OpenSSL 3 (`openssl version`; use an OpenSSL 3 installation if the system command lacks the client flags below). Python probes run inside the provided containers. Author v3 YAML for Envoy v1.40.2 in the `configs/` paths below; `.state/` contains generated PKI and applied copies, not your source. Keep each Envoy's admin interface on `127.0.0.1:9901` inside its container. Use the HTTP router as the final HTTP filter wherever you handle HTTP, and a short upstream connection timeout (about one second for these local fixtures). Labs 5 and 10 replace the primary Envoy config; Lab 7 extends the App A configuration from Lab 6.
 
-```sh
-mkdir -p .state/labs
-sh fixtures/pki.sh
-```
+Shared API references: [Envoy bootstrap and admin](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/config/bootstrap/v3/bootstrap.proto), [HTTP connection manager](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/extensions/filters/network/http_connection_manager/v3/http_connection_manager.proto), and [access-log format operators](https://www.envoyproxy.io/docs/envoy/v1.40.2/configuration/observability/access_log/usage).
 
 The helper generates test-only keys; no public DNS or system trust-store changes are needed. `.state/certs/` is mounted read-only at `/certs`; `.state/pki/` holds private CA keys and is not mounted. The ingress root signs an intermediate, which signs the ingress server and trusted operator leaves. The workload and HTTPS-origin roots are separate trust anchors; the rogue root is never trusted by the proxies. A `NAME.pem` contains the leaf followed by its intermediate when applicable; the private key is `NAME.key`.
 
@@ -21,15 +18,31 @@ The helper generates test-only keys; no public DNS or system trust-store changes
 
 **Role:** Ingress. **Goal:** Terminate TLS, select a server by SNI, and authenticate and authorize an administrative client.
 
-Start `sh lab.sh up stable canary`. In `.state/labs/lab5.yaml`, make one listener on `0.0.0.0:8443`. Add the listener filter `envoy.filters.listener.tls_inspector` (`envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector`). Create two filter chains with `filter_chain_match.transport_protocol: tls` and exactly one entry in `server_names` each (`public.lab.test` and `admin.lab.test`). Do not configure a default chain. Each chain uses transport socket `envoy.transport_sockets.tls` with `envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext`. Set `common_tls_context.tls_params.tls_minimum_protocol_version: TLSv1_2` and `tls_maximum_protocol_version: TLSv1_3` in both chains.
-
-- **Public chain:** Use `common_tls_context.tls_certificate_sds_secret_configs` with secret name `public-ingress`. Its `sds_config.path_config_source.path` is `/certs/public-sds.yaml`; set `poll_interval: 2s` under `path_config_source` so host bind mounts that miss filesystem events still reload. Use only a `public.lab.test` HTTP vhost routing prefix `/` to `stable:8080` over plaintext.
-- **Admin chain:** Use `common_tls_context.tls_certificates` with `certificate_chain.filename: /certs/admin.pem` and `private_key.filename: /certs/admin.key`. Set `require_client_certificate: true` in `DownstreamTlsContext`, then set `common_tls_context.validation_context.trusted_ca.filename: /certs/ingress-ca.pem`. Add `match_typed_subject_alt_names` with `san_type: URI` and `matcher.exact: spiffe://lab.test/operator/admin`. Use only an `admin.lab.test` HTTP vhost routing prefix `/` to `canary:8080` over plaintext.
-- Set `ignore_port_in_host_matching: true` on each `RouteConfiguration` so curl's `:8443` authority suffix does not change virtual-host selection. Do not route an admin HTTP authority from the public chain. Set HCM stdout logs with `%REQUESTED_SERVER_NAME%`, `%DOWNSTREAM_TLS_VERSION%`, `%DOWNSTREAM_LOCAL_DNS_SAN%`, `%DOWNSTREAM_PEER_URI_SAN%`, `%DOWNSTREAM_PEER_SERIAL%`, `%RESPONSE_CODE%`, and `%RESPONSE_CODE_DETAILS%`. Handshake failures precede HTTP logging; check the listener TLS counters and `no_filter_chain_match` for those failures.
+### 1. Set up the lab
 
 ```sh
-sh lab.sh check .state/labs/lab5.yaml
-sh lab.sh run .state/labs/lab5.yaml
+mkdir -p configs/lab5
+sh fixtures/pki.sh
+sh lab.sh up stable canary
+```
+
+`stable:8080` and `canary:8080` serve plaintext HTTP over Compose DNS. The primary Envoy's container port `8443` is published on host loopback; the probe uses curl's DNS override rather than changing system DNS.
+
+### 2. Prepare your Envoy configuration
+
+Author `configs/lab5/envoy.yaml`. On `0.0.0.0:8443`, inspect TLS ClientHello SNI and select distinct TLS chains for `public.lab.test` and `admin.lab.test`; reject connections without matching SNI. Both chains must negotiate TLS 1.2 and 1.3. Keep HTTP authority matching separate from SNI: each chain serves only its own hostname, including when the authority carries `:8443`.
+
+- **Public:** Serve `public.lab.test` without a client certificate and forward HTTP to `stable:8080`. Load the `public-ingress` certificate secret from `/certs/public-sds.yaml` and poll it (about every two seconds) so rotation works even if the host bind mount misses filesystem events.
+- **Admin:** Serve `admin.lab.test` using `/certs/admin.pem` and `/certs/admin.key`, and forward authorized requests to `canary:8080`. Require a client certificate anchored in `/certs/ingress-ca.pem` and the exact URI SAN `spiffe://lab.test/operator/admin`. A trusted issuer alone is insufficient.
+- Log SNI, negotiated TLS version, local DNS SAN, peer URI SAN and serial, and HTTP result/details to stdout. TLS failures occur before HTTP logging; inspect TLS and filter-chain miss counters.
+
+API references: [TLS inspector](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/extensions/filters/listener/tls_inspector/v3/tls_inspector.proto), [listener and filter chains](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/config/listener/v3/listener_components.proto), [TLS contexts and SDS integration](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/extensions/transport_sockets/tls/v3/tls.proto), and [HTTP routes](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/config/route/v3/route.proto).
+
+#### Check SNI, authority, and client authentication
+
+```sh
+sh lab.sh check configs/lab5/envoy.yaml
+sh lab.sh run configs/lab5/envoy.yaml
 
 ingress() {
   hostname=$1; shift
@@ -55,7 +68,7 @@ sh lab.sh admin '/stats?filter=ssl\.|no_filter_chain_match'
 sh lab.sh compose logs --tail=30 envoy
 ```
 
-Confirm both versions with the valid DNS name. Record the negotiated protocol, leaf DNS name, issuer chain, and successful verification. For a trusted-issuer but DNS-invalid server, temporarily point the **admin** chain's `certificate_chain` and `private_key` at `/certs/wrong-server.pem` and `/certs/wrong-server.key`. Re-run `sh lab.sh run .state/labs/lab5.yaml` and repeat the valid client request: curl must reject the certificate for `admin.lab.test`. Restore the admin pair and re-run the original config before proceeding. No test should need `--insecure`.
+Confirm both versions with the valid DNS name. Record the negotiated protocol, leaf DNS name, issuer chain, and successful verification. For a trusted-issuer but DNS-invalid server, temporarily use `/certs/wrong-server.pem` and `/certs/wrong-server.key` on the **admin** chain. Re-run `sh lab.sh run configs/lab5/envoy.yaml` and repeat the valid client request: curl must reject the certificate for `admin.lab.test`. Restore the admin pair and re-run the original config before proceeding. No test should need `--insecure`.
 
 ```sh
 for version in -tls1_2 -tls1_3; do
@@ -64,6 +77,8 @@ for version in -tls1_2 -tls1_3; do
     -verify_return_error -showcerts </dev/null
 done
 ```
+
+#### Rotate the public identity without restarting
 
 Rotate the public certificate without running or restarting Envoy. The helper issues a new key and leaf under new filenames and then atomically renames a complete SDS resource file over the old one. Do not single-file mount `public-sds.yaml` or separately overwrite a visible key and certificate. Run repeated, fresh requests while rotating, and compare the leaf serial and primary container start timestamp:
 
@@ -104,7 +119,18 @@ sh lab.sh admin '/certs'
 
 **Role:** Sidecar. **Goal:** Give workloads distinct identities, authorize the intended caller, and attribute failures to the right hop.
 
-`app-a`, `app-b`, and `app-c` each run the HTTP fixture on `127.0.0.1:8080` in the matching sidecar's network namespace. Only the sidecars join the internal `mesh` network; the apps use their sidecar's interfaces. Do not publish App B's ports. Create `.state/labs/lab6-a.yaml`, `lab6-b.yaml`, and `lab6-c.yaml` in the same directory:
+### 1. Set up the lab
+
+```sh
+mkdir -p configs/lab6
+sh fixtures/pki.sh
+```
+
+`app-a`, `app-b`, and `app-c` each run the HTTP fixture on `127.0.0.1:8080` in the matching sidecar's network namespace. The three sidecars join the internal `mesh` network; the apps use their sidecar's interfaces. Keep these Compose service IDs: mesh DNS resolves `sidecar-b`, and the workload certificates use the sidecar IDs as DNS SANs and the app IDs in their workload URI SANs. Do not publish App B's ports. The apps cannot start until their corresponding sidecars exist; applying your configs in Part 2 starts the sidecars and makes their shared network available.
+
+### 2. Prepare your Envoy configuration
+
+Author `configs/lab6/sidecar-a.yaml`, `configs/lab6/sidecar-b.yaml`, and `configs/lab6/sidecar-c.yaml`:
 
 | Sidecar | Listener | Upstream |
 | --- | --- | --- |
@@ -112,14 +138,18 @@ sh lab.sh admin '/certs'
 | `sidecar-c` | `127.0.0.1:15001`, plaintext HTTP | `sidecar-b:15006`, mTLS client `app-c` |
 | `sidecar-b` | `0.0.0.0:15006`, mTLS server `app-b` | `127.0.0.1:8080`, plaintext HTTP to its own app |
 
-- On A and C, resolve `sidecar-b` with a `STRICT_DNS` cluster. Configure `envoy.transport_sockets.tls` with `envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext`, `sni: sidecar-b`, the matching leaf/key under `/certs`, `trusted_ca.filename: /certs/workload-ca.pem`, and `match_typed_subject_alt_names` with `san_type: URI` and exact matcher `spiffe://lab.test/workload/app-b`. Use a plaintext `STATIC` cluster for B's loopback app. On A and C route `/outbound-local-error` to a `direct_response.status: 418` before the `/` route to B.
-- On B, use `DownstreamTlsContext` with `/certs/app-b.pem`, `/certs/app-b.key`, `require_client_certificate: true` and `common_tls_context.validation_context.trusted_ca.filename: /certs/workload-ca.pem`. Both A and C should authenticate at TLS. Install `envoy.filters.http.rbac` (`envoy.extensions.filters.http.rbac.v3.RBAC`) before the router. Under `rules`, set `action: ALLOW` with a single policy, `permissions: [{any: true}]`, and `principals[].authenticated.principal_name.exact: spiffe://lab.test/workload/app-a`. The certificate has a URI SAN, which the authenticated principal uses before DNS SAN or subject. Do not use a client-supplied header as identity. C should reach the HTTP filter and get 403, not fail the TLS handshake.
-- Preserve the incoming `x-request-id` (`preserve_external_request_id: true` on the HCMs), and pass `traceparent` through unchanged; this tests propagation, not a tracing exporter. Log `%REQUEST_HEADER(X-REQUEST-ID)%`, `%REQUEST_HEADER(TRACEPARENT)%`, `%RESPONSE_CODE%`, `%RESPONSE_CODE_DETAILS%`, `%RESPONSE_FLAGS%`, `%UPSTREAM_HOST%`, `%UPSTREAM_TLS_VERSION%`, `%UPSTREAM_PEER_URI_SAN%`, `%DOWNSTREAM_TLS_VERSION%`, and `%DOWNSTREAM_PEER_URI_SAN%` on stdout. Include a distinct proxy or listener label per log.
+- A and C resolve B through Compose DNS and originate TLS with SNI `sidecar-b`, using their matching `/certs/app-a` or `/certs/app-c` PEM/key pair. Check both the workload CA (`/certs/workload-ca.pem`) and B's exact URI SAN `spiffe://lab.test/workload/app-b`. A and C should return a local HTTP 418 on `/outbound-local-error` without contacting B; forward other paths to B.
+- B presents `/certs/app-b.pem` and `/certs/app-b.key` and requires a client certificate trusted by `/certs/workload-ca.pem`. Both A and C must pass TLS. Use HTTP RBAC before routing to authorize only the authenticated URI `spiffe://lab.test/workload/app-a`, never a caller-controlled header. The authenticated principal uses the URI SAN before the DNS SAN or subject. C must receive HTTP 403 rather than a TLS alert. Forward authorized requests to B's plaintext loopback backend.
+- Preserve the incoming `x-request-id` and pass `traceparent` through unchanged; this tests propagation, not a tracing exporter. Log both headers, status/details/flags, upstream host, downstream and upstream TLS versions and peer URI SANs to stdout. Label each proxy's log distinctly.
+
+API references: [TLS contexts](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/extensions/transport_sockets/tls/v3/tls.proto), [HTTP RBAC](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/extensions/filters/http/rbac/v3/rbac.proto), [authenticated principals](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/config/rbac/v3/rbac.proto), and [HTTP connection manager](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/extensions/filters/network/http_connection_manager/v3/http_connection_manager.proto).
+
+#### Start the sidecars and apps, then trace the requests
 
 ```sh
-sh lab.sh proxy sidecar-b .state/labs/lab6-b.yaml
-sh lab.sh proxy sidecar-a .state/labs/lab6-a.yaml
-sh lab.sh proxy sidecar-c .state/labs/lab6-c.yaml
+sh lab.sh proxy sidecar-b configs/lab6/sidecar-b.yaml
+sh lab.sh proxy sidecar-a configs/lab6/sidecar-a.yaml
+sh lab.sh proxy sidecar-c configs/lab6/sidecar-c.yaml
 sh lab.sh up app-a app-b app-c
 
 mesh_request() {
@@ -144,6 +174,8 @@ sh lab.sh fault app-b clear
 sh lab.sh compose logs --tail=40 sidecar-a sidecar-b sidecar-c
 sh lab.sh admin '/stats?filter=rbac\.|ssl\.' sidecar-b
 ```
+
+#### Check that B's backend is not directly reachable
 
 Prove B's app listener is reachable only inside its network namespace. Separately from the proxied requests above, B should succeed locally but A should have no TCP listener at B's mesh IP on port 8080:
 
@@ -170,16 +202,37 @@ PY
 
 **Role:** Sidecar plus egress gateway. **Goal:** Restrict destinations, originate verified HTTPS, and prove direct connections from the workload are blocked in this topology.
 
-Stop the primary Envoy for this exercise (`sh lab.sh compose stop envoy`) so a different lab's ingress config cannot bridge networks. Run `sh fixtures/pki.sh` if needed and `sh lab.sh up tls-a tls-b`. The fake origins listen on TCP 8443 on `outside` and the default network, without published ports; the default network is used later by Lab 10. `egress` joins `mesh` and `outside`. App A and its sidecar are only on the internal `mesh`. The two origin containers require the exact TLS SNI and report it, the served protocol version, and a replica identifier in JSON. No requests go to the public Internet.
-
-1. Copy `.state/labs/lab6-a.yaml` to `.state/labs/lab7-a.yaml` and add a new plaintext outbound HCM listener on `127.0.0.1:15002`. Forward HTTP prefix `/` to an `egress:15008` `STRICT_DNS` cluster over plaintext, preserving `Host`/`:authority`. Do not enable HTTP CONNECT upgrades.
-2. In `.state/labs/lab7-egress.yaml`, listen for plaintext HTTP at `0.0.0.0:15008`. Use exact virtual-host domains `partner-a.test` and `partner-b.test`, each with a `/` route to its fixed cluster. Give the fallback `domains: ["*"]` a `/` route with `direct_response.status: 403`; do not forward arbitrary domains or IPs. Separate the policies: accept plaintext application HTTP only for the allowlist, originate HTTPS only to those two clusters, and deny CONNECT (leave `upgrade_configs` for CONNECT absent, including at the routes). Do not use a tunnel or dynamic forward proxy.
-3. Set `type: STRICT_DNS`, `dns_lookup_family: V4_ONLY`, `dns_refresh_rate: 2s`, and `respect_dns_ttl: false` on `partner_a` and `partner_b`. In their `load_assignment`, resolve Compose DNS names `tls-a:8443` and `tls-b:8443`. In each upstream `envoy.transport_sockets.tls` / `UpstreamTlsContext`, set `sni` to the corresponding `partner-*.test`, `common_tls_context.validation_context.trusted_ca.filename: /certs/origin-ca.pem`, and an exact `match_typed_subject_alt_names` (type `DNS`) for the same `partner-*.test`. The Compose DNS target controls where to connect; it is not the hostname to authenticate. Use HTTP/1.1 upstream (the default if you do not request HTTP/2).
-4. Log `%REQUEST_HEADER(:AUTHORITY)%`, `%UPSTREAM_SERVER_NAME%` (the upstream SNI, not the downstream `%REQUESTED_SERVER_NAME%`), `%UPSTREAM_HOST%`, `%UPSTREAM_PEER_DNS_SAN%`, `%UPSTREAM_TLS_VERSION%`, `%RESPONSE_CODE_DETAILS%`, `%RESPONSE_FLAGS%`, `%UPSTREAM_TRANSPORT_FAILURE_REASON%`, `%BYTES_RECEIVED%`, and `%BYTES_SENT%` on the egress HCM.
+### 1. Set up the lab
 
 ```sh
-sh lab.sh proxy egress .state/labs/lab7-egress.yaml
-sh lab.sh proxy sidecar-a .state/labs/lab7-a.yaml
+mkdir -p configs/lab7
+sh lab.sh compose stop envoy
+sh fixtures/pki.sh
+sh lab.sh compose up -d --no-deps --scale tls-a=1 --scale tls-b=1 tls-a tls-b
+```
+
+Stop the primary Envoy so a different lab's ingress config cannot bridge networks. The fake origins listen on TCP 8443 on `outside` and the default network (also used in Lab 10), without published ports. `egress` joins `mesh` and `outside`; App A shares `sidecar-a`'s namespace and is only on the internal `mesh`. Start App A only after its sidecar is applied in Part 2. Keep the Compose service IDs: `egress`, `tls-a`, and `tls-b` are network-scoped DNS names; `partner-a.test` and `partner-b.test` are the HTTPS identities, not Compose service names. The origins require exact SNI and report it, the served protocol version, and a replica identifier in JSON. No requests go to the public Internet.
+
+### 2. Prepare your Envoy configuration
+
+Use the App A configuration you authored in [Lab 6](#lab-6--explicit-sidecar-mesh) as the starting point:
+
+```sh
+cp configs/lab6/sidecar-a.yaml configs/lab7/sidecar-a.yaml
+```
+
+- Extend `configs/lab7/sidecar-a.yaml` with a plaintext HTTP listener on `127.0.0.1:15002`. Forward ordinary HTTP to `egress:15008` over plaintext using Compose DNS, preserving the original authority.
+- Author `configs/lab7/egress.yaml` to accept plaintext HTTP on `0.0.0.0:15008`. Only the exact authorities `partner-a.test` and `partner-b.test` may select an upstream. Deny other authorities with a local 403. Neither listener may allow CONNECT, even for an allowlisted target; no tunneling or dynamic forward proxy.
+- Use one fixed cluster per destination: name them `partner_a` and `partner_b` for the probes. Resolve `tls-a:8443` and `tls-b:8443`, respectively, using IPv4 strict DNS with a fixed refresh around two seconds instead of the DNS TTL. Originate verified HTTPS using HTTP/1.1: send the matching `partner-*.test` SNI and require both `/certs/origin-ca.pem` trust and an exact DNS SAN for the same name. The DNS address determines where to connect; SNI and certificate validation govern the server's identity.
+- Log authority, **upstream** SNI, upstream address, peer DNS SAN, negotiated upstream TLS version, HTTP result details/flags, upstream transport failure reason, and bytes received/sent. Keep local denials distinguishable from attempted upstream connections.
+
+API references: [cluster discovery and upstreams](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/config/cluster/v3/cluster.proto), [HTTP virtual hosts and routes](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/config/route/v3/route_components.proto), [upstream TLS](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/extensions/transport_sockets/tls/v3/tls.proto), and [certificate validation](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/extensions/transport_sockets/tls/v3/common.proto).
+
+#### Start the gateway and sidecar, then test the allowlist
+
+```sh
+sh lab.sh proxy egress configs/lab7/egress.yaml
+sh lab.sh proxy sidecar-a configs/lab7/sidecar-a.yaml
 sh lab.sh up app-a
 
 egress_request() {
@@ -211,7 +264,11 @@ PY
 sh lab.sh compose logs --tail=40 egress
 ```
 
-For one request, change **only** `partner_a`'s SNI to `partner-b.test`; reapply via `sh lab.sh proxy egress .state/labs/lab7-egress.yaml`. Expect HTTP 503 with an upstream connection/transport failure in egress logs. `sh lab.sh compose logs --tail=20 tls-a` shows the origin's explicit SNI rejection. Restore SNI, then change **only** the exact SAN matcher to `partner-b.test` and reapply. This time the origin accepts SNI but Envoy rejects the server identity. Expect 503 again; inspect `sh lab.sh admin '/stats?filter=cluster.partner_a.ssl' egress` for `fail_verify_san`. The two failures are distinct. Restore both fields and reapply before the DNS exercise.
+#### Separate SNI rejection from SAN rejection
+
+For one request, change **only** `partner_a`'s SNI to `partner-b.test`; reapply via `sh lab.sh proxy egress configs/lab7/egress.yaml`. Expect HTTP 503 with an upstream connection/transport failure in egress logs. `sh lab.sh compose logs --tail=20 tls-a` shows the origin's explicit SNI rejection. Restore SNI, then change **only** the expected DNS SAN to `partner-b.test` and reapply. This time the origin accepts SNI but Envoy rejects the server identity. Expect 503 again; inspect `sh lab.sh admin '/stats?filter=cluster.partner_a.ssl' egress` for `fail_verify_san`. The two failures are distinct. Restore both settings and reapply before the DNS exercise.
+
+#### Probe direct connections from App A
 
 With one replica of each origin, probe both by DNS and by each of their actual IPs directly from the app namespace. A DNS failure alone is not proof of TCP isolation. Neither origin should be accessible from App A, even though both proxied requests succeeded:
 
@@ -234,6 +291,8 @@ for target in ["tls-a", "tls-b", *sys.argv[1:]]:
         print(target, "blocked:", err)
 PY
 ```
+
+#### Observe DNS membership changes live
 
 Use DNS endpoint addition/removal as a reproducible update rather than assuming a restarted container gets a new IP. Capture one address initially, then scale to two without reloading either proxy. The commands wait for each membership change. Compare the returned `instance` fields while two replicas are up, and verify that the removed address disappears after scaling back down.
 
@@ -268,18 +327,35 @@ await_partner_count 1
 
 **Role:** Ingress. **Goal:** Observe raw TCP, SNI-based TLS passthrough, and connection-level failures without HTTP termination at the proxy.
 
-Run `sh fixtures/pki.sh` and `sh lab.sh up stable tcp-echo tls-a tls-b`. Author `.state/labs/lab10.yaml` with both listeners below. If you did Lab 7, make sure `tls-a` is back to one replica. Use `STRICT_DNS` clusters for Compose service endpoints and the network filter `envoy.filters.network.tcp_proxy` with type `envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy`. Give each filter a distinct `stat_prefix` and fixed `cluster`.
-
-| Primary listener | Match and cluster |
-| --- | --- |
-| `0.0.0.0:10000` | One unconditional raw chain to `tcp-echo:9000`, stat prefix `echo`, `idle_timeout: 3s` |
-| `0.0.0.0:8443` | Use `envoy.filters.listener.tls_inspector`; two chains with `transport_protocol: tls` and `server_names` containing only `partner-a.test` or `partner-b.test`. Send to `tls-a:8443` or `tls-b:8443`, respectively. No default chain. |
-
-Use neither a downstream TLS transport socket nor an upstream TLS transport socket on the passthrough path: `tls_inspector` reads the ClientHello and leaves the bytes for `tcp_proxy`. The origins, not Envoy, present their certificate and terminate TLS. Set stdout TCP `access_log` with `%REQUESTED_SERVER_NAME%`, `%DOWNSTREAM_REMOTE_ADDRESS%`, `%UPSTREAM_HOST%`, `%RESPONSE_FLAGS%`, `%CONNECTION_TERMINATION_DETAILS%`, `%BYTES_RECEIVED%`, `%BYTES_SENT%`, and `%DURATION%`. No-match cases occur before a TCP filter runs; use listener-level `no_filter_chain_match` instead of expecting a TCP filter log for those rejected connections.
+### 1. Set up the lab
 
 ```sh
-sh lab.sh check .state/labs/lab10.yaml
-sh lab.sh run .state/labs/lab10.yaml
+mkdir -p configs/lab10
+sh fixtures/pki.sh
+sh lab.sh up stable tcp-echo
+sh lab.sh compose up -d --no-deps --scale tls-a=1 --scale tls-b=1 tls-a tls-b
+```
+
+On the default Compose network, `tcp-echo:9000` echoes raw bytes and `tcp-echo:9001` requires a PROXY protocol v1 header before echoing. The two origin fixtures listen on `tls-a:8443` and `tls-b:8443`, with certificates for `partner-a.test` and `partner-b.test`, respectively. The `stable` container can reach the primary proxy as `envoy` on this network; the host reaches its published TLS port on loopback. Keep those service IDs for Compose DNS and the expected TLS names for SNI and host verification.
+
+### 2. Prepare your Envoy configuration
+
+Author `configs/lab10/envoy.yaml`. Use TCP proxying to fixed destinations discovered through Compose DNS, with distinct TCP stats prefixes per forwarding path:
+
+| Primary listener | Required behavior |
+| --- | --- |
+| `0.0.0.0:10000` | Forward arbitrary bytes to `tcp-echo:9000`, using stats prefix `echo` and closing idle connections after three seconds. |
+| `0.0.0.0:8443` | Inspect ClientHello and forward TLS unchanged: `partner-a.test` to `tls-a:8443`, `partner-b.test` to `tls-b:8443`; reject missing or unknown SNI. |
+
+Envoy must neither terminate nor originate TLS on the passthrough path: the origins present their own certificates and negotiate TLS with the client. Log inspected SNI, downstream address, upstream endpoint, flags, connection termination details, byte counts, and duration to stdout. Filter-chain misses occur before the TCP proxy runs, so check the listener's `no_filter_chain_match` counter rather than expecting a TCP access log for those misses.
+
+API references: [TCP proxy](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/extensions/filters/network/tcp_proxy/v3/tcp_proxy.proto), [TLS inspector](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/extensions/filters/listener/tls_inspector/v3/tls_inspector.proto), and [listener and filter chains](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/config/listener/v3/listener_components.proto).
+
+#### Verify raw echo, idle close, and TLS passthrough
+
+```sh
+sh lab.sh check configs/lab10/envoy.yaml
+sh lab.sh run configs/lab10/envoy.yaml
 
 # Send binary-safe payload and confirm Envoy closes the idle socket after about 3 s.
 sh lab.sh compose exec -T stable python - <<'PY'
@@ -315,11 +391,11 @@ openssl s_client -connect 127.0.0.1:8443 -servername partner-a.test \
 openssl x509 -in .state/certs/tls-a.pem -noout -sha256 -fingerprint
 ```
 
-### Optional — original client address with PROXY protocol
+#### Optional — original client address with PROXY protocol
 
-In the raw echo test, `tcp-echo:9000` logs `peer` as Envoy's upstream socket, not the address printed by the `stable` client. Change the raw echo upstream to `tcp-echo:9001`, reapply with `sh lab.sh run .state/labs/lab10.yaml`, and repeat the probe without PROXY protocol enabled. The fixture closes the socket and logs a rejected header instead of returning the payload.
+In the raw echo test, `tcp-echo:9000` logs `peer` as Envoy's upstream socket, not the address printed by the `stable` client. Change the raw echo upstream to `tcp-echo:9001`, reapply with `sh lab.sh run configs/lab10/envoy.yaml`, and repeat the probe without PROXY protocol enabled. The fixture closes the socket and logs a rejected header instead of returning the payload.
 
-Wrap only that upstream cluster's raw socket with `envoy.transport_sockets.upstream_proxy_protocol`, typed `envoy.extensions.transport_sockets.proxy_protocol.v3.ProxyProtocolUpstreamTransport`. Set `config.version: V1` and its nested `transport_socket` to `envoy.transport_sockets.raw_buffer` with `envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer`. Reapply the config and repeat the raw echo probe. `peer` is still Envoy; `advertised_client` should now match the IP and port printed by `stable` and Envoy's downstream address. Use the same-bridge probe rather than the host port so host NAT does not obscure the comparison. The receiver should only trust PROXY protocol headers from trusted proxies; do not enable a downstream decoder for arbitrary clients.
+Make Envoy send a [PROXY protocol v1 header on the upstream connection](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/extensions/transport_sockets/proxy_protocol/v3/upstream_proxy_protocol.proto) for that echo cluster only, leaving the following payload as raw bytes. Reapply the config and repeat the raw echo probe. `peer` is still Envoy; `advertised_client` should now match the IP and port printed by `stable` and Envoy's downstream address. Use the same-bridge probe rather than the host port so host NAT does not obscure the comparison. The receiver should only trust PROXY protocol headers from trusted proxies; do not enable a downstream decoder for arbitrary clients.
 
 **Completion:** Demonstrate echo, idle close, deliberate no-SNI failure, and both passthrough origins with their own certificates; support each outcome with the connection metrics or logs. If a chain is wrong, compare `/config_dump` and `no_filter_chain_match` before changing certificates. After the optional drill, restore raw port 9000 and remove the wrapper to return to the baseline. Use `sh lab.sh compose stop tcp-echo tls-a tls-b` when done with these fixtures, or keep the origins for the capstone.
 

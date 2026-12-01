@@ -2,14 +2,7 @@
 
 The fixtures are supplied; **you write the Envoy configuration**. Start with one proxy and two HTTP backends. Add protocols, policy, and a control plane as you need them. All exercises use Envoy's v3 API and the pinned image `envoyproxy/envoy:v1.40.2`.
 
-```mermaid
-flowchart LR
-    Client --> Ingress
-    Ingress --> A[App A sidecar]
-    A --> B[App B sidecar]
-    A --> Egress --> Partners[Local TLS origins]
-    XDS[xDS server] -. config .-> Ingress
-```
+Each lab has two parts: **set up the lab** with supplied fixtures, then **prepare your Envoy configuration** against the behavior and checks. Save your work in the [configuration directories](configs/README.md) so you can commit and revisit it.
 
 | Lab | What you configure |
 |---|---|
@@ -26,6 +19,32 @@ flowchart LR
 | [11. Observability and incident diagnosis](#lab-11--observability-and-incident-diagnosis) | Logs, stats, and root-cause evidence |
 | [12. xDS dynamic configuration](labs/xds.md) | Filesystem discovery, ADS, resource updates, ACK/NACK |
 | [Capstone](labs/capstone.md) | Assemble the topology in Compose, then run it on kind |
+
+## Lab architecture
+
+```mermaid
+flowchart LR
+    Source["configs/labN/: your Envoy source"] --> Runner["lab.sh"]
+    Runner --> Compose["Docker Compose reads compose.yaml"]
+    Runner --> Applied[".state/work/: validated runtime copies"]
+    Applied -->|read-only mount| Proxies["Ingress, sidecar and egress Envoys"]
+    Compose -. starts .-> Proxies
+    Compose -. starts .-> Fixtures["Backends, policy, protocol and xDS fixtures"]
+    Client["Host client"] --> Proxies --> Fixtures
+    Fixtures -. ADS in Lab 12 .-> Proxies
+```
+
+| Location | What belongs there |
+|---|---|
+| [`configs/`](configs/README.md) | Your bootstraps and portable xDS sources. Use `configs/labN/` for one lab and `configs/capstone/` for the capstone. Commit these files to retain your work. |
+| `README.md`, [`labs/`](labs/) | Setup steps, exercises, and verification probes. |
+| [`lab.sh`](lab.sh), [`compose.yaml`](compose.yaml) | The runner and the container definitions. Neither generates an Envoy answer. |
+| [`fixtures/`](fixtures/), [`http/http_service.py`](http/http_service.py) | Supplied services, setup helpers and fault controls. The older `setup.sh` scripts are not part of this Compose workflow. |
+| `.state/` | Ignored runtime state only: staged bootstraps, generated certificates, local xDS publications and publisher state, and the kind kubeconfig. Never make your configuration edits here. |
+
+`lab.sh` always invokes Compose with this repository's project directory and `compose.yaml`. `up` starts named fixtures (default: `stable` and `canary`). `check` stages a copy of the input and asks the pinned Envoy image to validate it. `run` and `proxy` do the same check first, then save the approved copy in `.state/work/`, mounted as `/etc/envoy/study` in the proxy. `run` recreates the primary Envoy; `proxy` starts or restarts the selected sidecar or egress Envoy. Editing the source does not edit the running copy: rerun `run` or `proxy` for bootstrap edits. Filesystem discovery and ADS have their own live-update paths in Lab 12. `down` removes only this Compose project's containers and networks; tracked configs and local state remain.
+
+Clients on the host use loopback-published traffic ports. Inside Compose, Envoy uses service DNS names and **container** ports (for example `stable:8080`, not `127.0.0.1:18081`). In the mesh exercises, an app shares its sidecar's network namespace and can keep its own port on loopback. `mesh` is internal; the egress Envoy also joins `outside`, where it reaches the fake partner origins. The ADS server is a separate fixture: Envoy connects to `xds:18000`, while you publish desired state through `127.0.0.1:18001`.
 
 ## Start here
 
@@ -64,7 +83,6 @@ docker compose version
 sh lab.sh up
 curl -fsS http://127.0.0.1:18081/echo/hello | jq
 curl -fsS http://127.0.0.1:18082/echo/hello | jq
-mkdir -p .state/work
 ```
 
 These curls bypass Envoy and should return `service: stable` and `service: canary`. Both containers listen on port `8080`; use **`stable:8080` and `canary:8080` in Envoy**, not host ports `18081` and `18082`. The Compose lab does not use the older host-only `setup.sh` scripts or require a host Python installation.
@@ -79,13 +97,7 @@ These curls bypass Envoy and should return `service: stable` and `service: canar
 | `sh lab.sh compose logs --tail=20 envoy stable` | Compare proxy and backend logs |
 | `sh lab.sh down` | Remove the lab containers and networks; your `.state/` files remain |
 
-Put your drafts anywhere; `.state/work/` is ignored. Every bootstrap needs this admin block. Envoy's traffic listeners can use `0.0.0.0` inside the container; Compose publishes ports `8080`, `8443` and `10000` only on host loopback. The admin port is **not published**; `lab.sh admin` reads it from the proxy's own network namespace.
-
-```yaml
-admin:
-  address:
-    socket_address: {address: 127.0.0.1, port_value: 9901}
-```
+Every bootstrap needs an admin listener on `127.0.0.1:9901` inside its Envoy container so the runner can check readiness. The host cannot connect to admin directly; `lab.sh admin` starts a temporary client in that proxy's network namespace. For the primary Envoy's traffic listeners, Compose publishes ports `8080`, `8443` and `10000` only on host loopback; bind the corresponding listener inside the container to `0.0.0.0` unless the exercise says otherwise.
 
 ```sh
 sh lab.sh admin /server_info | jq '{version, state, uptime_current_epoch}'
@@ -116,172 +128,253 @@ Settings accumulate; use `clear` **between rows** unless combining faults on pur
 
 **Goal:** Trace `listener → filter chain → HTTP connection manager → route → cluster → endpoint`.
 
-1. Write `.state/work/lab1.yaml`. Under `static_resources.listeners`, bind `0.0.0.0:8080` and add a filter chain with `envoy.filters.network.http_connection_manager` (`envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager`). Set `stat_prefix`, an inline `route_config` with domains `["*"]`, and the `envoy.filters.http.router` filter (`envoy.extensions.filters.http.router.v3.Router`). Match prefix `/echo/` and route it to `healthy_upstreams`. No catch-all route: `/missing` must fail.
-2. Define `healthy_upstreams` under `static_resources.clusters`: `type: STRICT_DNS`, `dns_lookup_family: V4_ONLY`, `connect_timeout: 1s`, `dns_refresh_rate: 2s`, `lb_policy: ROUND_ROBIN`. Put both `stable:8080` and `canary:8080` in `load_assignment`. Add a stdout access log to the HCM and the standard admin block.
-3. Run your draft and probe it. If you get stuck, compare it with [the Lab 1 checkpoint](configs/lab1/static-reverse-proxy.yaml); you can also run the checkpoint unchanged to rule out a fixture problem.
+### 1. Set up the lab
 
 ```sh
-sh lab.sh run .state/work/lab1.yaml
+mkdir -p configs/lab1
+sh lab.sh up stable canary
+sh lab.sh fault stable clear
+sh lab.sh fault canary clear
+curl -fsS http://127.0.0.1:18081/echo/lab1 | jq -r .service
+curl -fsS http://127.0.0.1:18082/echo/lab1 | jq -r .service
+```
+
+Expect `stable` and `canary`. The endpoints from Envoy are `stable:8080` and `canary:8080`.
+
+### 2. Prepare your Envoy configuration
+
+Create `configs/lab1/envoy.yaml`. On port `8080`, accept requests to `/echo/` and its descendants for any host. Distribute them round-robin across both DNS-discovered backends in one cluster. `/missing` must return an Envoy-generated `404` without an upstream attempt. Log the selected route and upstream address to stdout, and expose the lab admin listener.
+
+Use the [bootstrap](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/config/bootstrap/v3/bootstrap.proto.html), [HTTP connection manager](https://www.envoyproxy.io/docs/envoy/v1.40.2/configuration/http/http_conn_man/http_conn_man.html), and [service discovery](https://www.envoyproxy.io/docs/envoy/v1.40.2/intro/arch_overview/upstream/service_discovery.html) references. Start with one endpoint to trace the path, then add the second.
+
+#### Check your work
+
+```sh
+sh lab.sh check configs/lab1/envoy.yaml
+sh lab.sh run configs/lab1/envoy.yaml
 for i in $(seq 1 10); do curl -fsS http://127.0.0.1:8080/echo/lab1 | jq -r .service; done
 curl -i http://127.0.0.1:8080/missing
 sh lab.sh admin /config_dump | jq -r '.configs[]."@type"'
-sh lab.sh admin /clusters | grep '^healthy_upstreams::'
+sh lab.sh admin /clusters
+sh lab.sh compose logs --tail=15 envoy
 ```
 
-Both backends should receive requests; `/missing` returns a local `404` (`NR`, no upstream host). Read `/config_dump` for the configured hostnames and `/clusters` for the resolved endpoints. Stop canary with `sh lab.sh compose stop canary`, repeat the calls and inspect `/clusters` immediately and after a few DNS refreshes. An old address may fail before DNS removes it; a failed refresh can also retain last-known addresses. Restore with `sh lab.sh up canary` and watch it return.
+Both services should receive traffic, and the missing route should show `NR` and no upstream. Stop canary with `sh lab.sh compose stop canary`. Compare live hosts and request outcomes immediately and after a few DNS refreshes; a failed refresh may retain the last known address. Restore it with `sh lab.sh up canary`.
 
-**Discovery drill:** For a `STATIC` comparison, replace hostnames with current container IPs (copy from `/clusters` or run `sh lab.sh compose exec -T stable hostname -i`) and remove DNS-only settings; restart a backend and note that STATIC does not learn a different IP. For `LOGICAL_DNS`, keep just one DNS endpoint, restore its hostname, and compare the logical host with the resolved IPs from `STRICT_DNS`. Restore your two-host baseline. Explain why a route names a cluster, not a particular host.
+Compare STATIC with a literal container address and LOGICAL_DNS with a single DNS name. What changes if a container gets a new IP? Why does a route name a cluster rather than an endpoint? Save portable experiment variants in `configs/lab1/`; keep any copy with actual container IPs in `.state/`.
 
 ## Lab 2 — Virtual hosts and HTTP routing
 
-**Goal:** Predict the selected virtual host and the first matching route. Start from Lab 1; create `.state/work/lab2.yaml` and split the upstreams into `api_stable` and `api_canary`, each with one endpoint. Set `ignore_port_in_host_matching: true` and give the `api` virtual host domains `[api.lab]`. Implement the rules in this order:
+**Goal:** Predict which virtual host and which route handle a request.
 
-| Match for `api.lab` | Action |
-|---|---|
-| Header `x-user-group: beta` | Canary, before any other path rule |
-| Prefix `/v1/`, prefix `/v2/` | Stable, canary respectively |
-| Exact `/catalog` and `preview=1` query parameter | Canary |
-| Safe regex `/items/[0-9]+` | Stable |
-| Prefix `/legacy/` | `301` redirect to `/v1/` preserving the suffix |
-| Exact `/public/catalog` | Stable; rewrite to `/internal/catalog`; overwrite `x-lab-routed: catalog` |
-| Catch-all `/` | `weighted_clusters` 90 stable / 10 canary |
-
-In a separate wildcard virtual host, respond with `direct_response: {status: 421}`. Use `generate_request_id: true`, echo `%REQ(X-REQUEST-ID)%` into an `x-lab-request-id` response header, and log it with `%REQ(:AUTHORITY)%` and `%ROUTE_NAME%`. Name routes `api/...` or `reject/...` so the log identifies both host and route. The [Lab 2 checkpoint](configs/lab2/virtual-hosts-and-http-routing.v2.yaml) shows these fields. The [subset variant](configs/lab2/virtual-hosts-and-http-routing.v1.yaml) is a separate comparison, not the weighted solution.
+### 1. Set up the lab
 
 ```sh
-sh lab.sh run .state/work/lab2.yaml
-base=http://127.0.0.1:8080
-curl -fsS -H 'Host: api.lab' "$base/v1/test" | jq .service     # stable
-curl -fsS -H 'Host: api.lab' "$base/v2/test" | jq .service     # canary
-curl -fsS -H 'Host: api.lab' -H 'x-user-group: beta' "$base/v1/test" | jq .service  # canary
-curl -fsS -H 'Host: api.lab' "$base/catalog?preview=1" | jq .service  # canary
-curl -fsS -H 'Host: api.lab' "$base/items/42" | jq .service    # stable; log route api/items
-curl -i -H 'Host: api.lab' "$base/legacy/part"                 # 301, Location ends in /v1/part
-curl -i -H 'Host: api.lab' -H 'x-lab-routed: spoofed' "$base/public/catalog"
-curl -i -H 'Host: other.lab' "$base/"                          # 421
-for i in $(seq 1 1000); do curl -fsS -H 'Host: api.lab' "$base/rollout" | jq -r .service; done | sort | uniq -c
-sh lab.sh compose logs --tail=10 envoy stable
+mkdir -p configs/lab2
+sh lab.sh up stable canary
+sh lab.sh fault stable clear
+sh lab.sh fault canary clear
 ```
 
-Check that the backend received `/internal/catalog`, `x-lab-routed: catalog`, and the same request ID returned to the client. The weighted sample should be near 900/100, not exact. Move `api/beta` below `api/v1` and repeat the beta call: it now goes to stable. Restore the original order; compare why HTTP route precedence differs from TLS filter-chain selection in Lab 5.
+The backends echo the actual request path and headers. `api.lab` and `other.lab` are test `Host` values and need no DNS records.
+
+### 2. Prepare your Envoy configuration
+
+Use your Lab 1 work as a starting point for `configs/lab2/envoy.yaml`. Design routes that meet this contract:
+
+| Request | Expected result |
+|---|---|
+| `api.lab` with `x-user-group: beta` | Canary, even for `/v1/test` |
+| `api.lab` with `/v1/…` or `/v2/…` | Stable or canary, respectively |
+| `api.lab` with `/catalog?preview=1` | Canary |
+| `api.lab` with `/items/42` | Stable via a route that accepts only numeric item IDs |
+| `api.lab` with `/legacy/part` | `301` with a `Location` ending in `/v1/part` |
+| `api.lab` with `/public/catalog` | Stable sees `/internal/catalog` and `x-lab-routed: catalog`, even if the caller sent a different value |
+| `api.lab` with `/rollout` | About 90% stable and 10% canary across many requests |
+| `other.lab` | Local `421`; no upstream request |
+
+Make the same request ID visible at the backend, in the proxy log, and in an `x-lab-request-id` response header. Make the log identify the virtual host and route. Use the [route matching reference](https://www.envoyproxy.io/docs/envoy/v1.40.2/configuration/http/http_conn_man/route_matching.html) to work out precedence and the difference between a rewrite and a redirect.
+
+#### Check your work
+
+```sh
+sh lab.sh run configs/lab2/envoy.yaml
+base=http://127.0.0.1:8080
+curl -fsS -H 'Host: api.lab' "$base/v1/test" | jq .service
+curl -fsS -H 'Host: api.lab' "$base/v2/test" | jq .service
+curl -fsS -H 'Host: api.lab' -H 'x-user-group: beta' "$base/v1/test" | jq .service
+curl -fsS -H 'Host: api.lab' "$base/catalog?preview=1" | jq .service
+curl -fsS -H 'Host: api.lab' "$base/items/42" | jq .service
+curl -i -H 'Host: api.lab' "$base/legacy/part"
+curl -i -H 'Host: api.lab' -H 'x-lab-routed: spoofed' "$base/public/catalog"
+curl -i -H 'Host: other.lab' "$base/"
+for i in $(seq 1 1000); do curl -fsS -H 'Host: api.lab' "$base/rollout" | jq -r .service; done | sort | uniq -c
+sh lab.sh compose logs --tail=15 envoy
+```
+
+The weighted split won't be exactly 900/100. Change the route order so the beta request for `/v1/test` goes to stable without changing match conditions. Predict the result before testing, then restore the required behavior.
 
 ## Lab 3 — Timeouts, retries, and failure budgets
 
-**Goal:** Distinguish deadlines from retry amplification. Copy Lab 1 to `.state/work/lab3.yaml`; start with cleared faults and both backends running. Add the following routes **before** the Lab 1 `/echo/` route:
+**Goal:** Distinguish deadlines from retry amplification and prove that a failed write isn't replayed.
 
-| Match | Policy |
-|---|---|
-| `/echo/deadline` (exact) | `timeout: 2s`, no retries |
-| `/echo/retry` (exact) and `':method'` is `GET` | `timeout: 2s`; `retry_policy` with `num_retries: 2`, `per_try_timeout: 0.5s`, `retry_on: connect-failure,reset,retriable-status-codes`, `retriable_status_codes: [503]` |
-| `/echo/retry` (exact), any method | `timeout: 2s`, no retries |
-
-On the virtual host, set `include_request_attempt_count: true` and `include_attempt_count_in_response: true`. Add `%UPSTREAM_REQUEST_ATTEMPT_COUNT%` and `%DURATION%` to your log. To avoid a failed host when possible, add `retry_host_predicate` to the **GET** retry policy: name `envoy.retry_host_predicates.previous_hosts`, type `type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate`, with `host_selection_retry_max_attempts: 3`. The predicate is best-effort, not a guarantee of a distinct host on every attempt.
+### 1. Set up the lab
 
 ```sh
-sh lab.sh run .state/work/lab3.yaml
+mkdir -p configs/lab3
+sh lab.sh up stable canary
+sh lab.sh fault stable clear
+sh lab.sh fault canary clear
+sh lab.sh fault stable
+```
+
+The fixture can return HTTP errors, delay a response, or reset the connection. Its `writes` counter increments before a `POST` returns, including when the client gets an error. Read it before and after the write.
+
+### 2. Prepare your Envoy configuration
+
+Build `configs/lab3/envoy.yaml` from your Lab 1 baseline. Meet these policies for both backends:
+
+| Request | Required behavior |
+|---|---|
+| `/echo/deadline` | 2 s end-to-end route deadline with no retries |
+| `GET /echo/retry` | 2 s total, 500 ms per try, at most two retries; retry connection failures, resets, and HTTP `503`, but not HTTP `500` |
+| `POST /echo/retry` | One attempt; never replay the write |
+
+Expose attempt count and timing in logs or response headers. Work out how to prefer an untried host when retrying, and which deadlines still apply after selecting another host. Use the [router's timeout and retry notes](https://www.envoyproxy.io/docs/envoy/v1.40.2/configuration/http/http_filters/router_filter.html) and the [route API](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/config/route/v3/route_components.proto.html).
+
+#### Check your work
+
+```sh
+sh lab.sh run configs/lab3/envoy.yaml
 base=http://127.0.0.1:8080
 sh lab.sh fault stable delay_ms=3000
 sh lab.sh fault canary delay_ms=3000
-curl -sS -o /dev/null -w '%{http_code} %{time_total}\n' "$base/echo/deadline" # 504 at ~2 s
-curl -i "$base/echo/retry"   # per-try expirations; inspect attempts and elapsed time
+curl -sS -o /dev/null -w '%{http_code} %{time_total}\n' "$base/echo/deadline"
+curl -i "$base/echo/retry"
 sh lab.sh admin '/stats?filter=upstream_rq_(timeout|per_try_timeout|retry)'
 sh lab.sh fault stable clear
 sh lab.sh fault canary clear
 sh lab.sh fault stable status=503
 sh lab.sh fault canary status=503
-curl -i "$base/echo/retry"                   # final 503, three attempts
-curl -i -d 'order=one' "$base/echo/retry"    # 503, one attempt, one write total across the pair
+curl -i "$base/echo/retry"
+sh lab.sh fault stable
+sh lab.sh fault canary
+curl -i -d 'order=one' "$base/echo/retry"
 sh lab.sh fault stable
 sh lab.sh fault canary
 ```
 
-- Change both statuses to `500` and repeat GET: `500` is **not** in the configured status list. Change `retry_on` to `5xx` and observe the difference. Compare per-backend `requests`/`writes` deltas, not absolute counters.
-- Clear both; set only `stable reset=true`. Send several GETs: they succeed via canary; some require a retry. Contrast this with a **connect** failure by temporarily pointing a separate cluster at `stable:8089` (closed port). Compare the access log details and `upstream_cx_connect_fail` versus `upstream_rq_rx_reset`. Refusal is immediate; a connect timeout is the limit on establishing the TCP connection, not the 2 s route deadline.
-- Clear stable and set only `stable delay_ms=1500`. Run `seq 1 32 | xargs -P 8 -n 1 sh -c 'curl -sS -o /dev/null -w "%{http_code} %{time_total}\n" "http://127.0.0.1:8080/echo/retry?i=$1"' sh`. Compare `upstream_rq_retry`, `upstream_rq_per_try_timeout`, and request counters before and after. The configured upper bound is **one original plus two retries** per eligible request, not three retries.
-- With both backends slow again, shorten the GET route to `1.2s` and rerun. The outer deadline includes connection, attempts, and backoff. Compare `curl --max-time 0.1 "$base/echo/retry"` (client cancellation, curl exit 28) with an Envoy-generated `504`. Use [Lab 9's deadline probe](labs/policy-and-grpc.md#lab-9--grpc-and-http2) to pass a gRPC deadline and compare its cap with the proxy's route timeout. Optional: enable `hedge_policy.hedge_on_per_try_timeout` on GET only and watch overlapping attempts.
+Expect `504` near 2 s for `/echo/deadline`. With both apps returning `503`, expect three GET attempts but only one POST write across the pair. Change both statuses to `500` and show how the retry result differs.
 
-Clear both faults when finished. Explain which deadline cuts off the third 500 ms attempt with a 1.2 s total budget, and why retrying a failed `POST` can duplicate work.
+- Clear both, then inject `reset=true` on stable alone. Contrast a reset with a connection request to a closed upstream port (`stable:8089`); compare `upstream_rq_rx_reset` with `upstream_cx_connect_fail`.
+- Clear stable, set `delay_ms=1500` on it only, and run `seq 1 32 | xargs -P 8 -n 1 sh -c 'curl -sS -o /dev/null -w "%{http_code} %{time_total}\n" "http://127.0.0.1:8080/echo/retry?i=$1"' sh`. Compare retry counters with the combined backend request count; one original plus two retries is the maximum per eligible request.
+- Shorten the GET route to `1.2s` with both backends slow. Explain which deadline cuts off the third attempt. Compare an Envoy `504` with `curl --max-time 0.1 "$base/echo/retry"`, which cancels on the client. Lab 9 adds a client-supplied gRPC deadline. Optionally compare hedging with sequential retries.
+
+Clear both faults when finished.
 
 ## Lab 4 — Health checks, outlier detection, and circuit breaking
 
-**Goal:** Prove active health failure, passive ejection, and pool overflow separately. Copy Lab 1 to `.state/work/lab4.yaml`.
+**Goal:** Prove active health failure, passive ejection, and pool overflow separately.
 
-1. On `healthy_upstreams`, add an HTTP `health_checks` entry for `/health` with `timeout: 0.5s`, `interval: 1s`, `no_traffic_interval: 1s`, `unhealthy_threshold: 1`, `healthy_threshold: 1`. Set `common_lb_config.healthy_panic_threshold.value: 0` initially.
-2. Add `outlier_detection`: `consecutive_5xx: 2`, `interval: 1s`, `base_ejection_time: 5s`, `max_ejection_percent: 50`, `successful_active_health_check_uneject_host: false`. The last field keeps a healthy health-check response from immediately undoing the passive ejection.
-3. Add a separate route `/echo/pressure` (before `/echo/`) to a single-endpoint cluster `pressure` using `stable:8080`. Give it HTTP/1.1 upstream and `circuit_breakers.thresholds` for `priority: DEFAULT`, `max_connections: 1`, `max_pending_requests: 1`, `max_requests: 1`, `max_retries: 0`.
+### 1. Set up the lab
 
 ```sh
-sh lab.sh run .state/work/lab4.yaml
-base=http://127.0.0.1:8080
-sh lab.sh fault stable healthy=false
-curl -i http://127.0.0.1:18081/health         # 503; /echo/test still 200
-sh lab.sh admin /clusters                    # stable gains failed_active_hc after a probe
-sh lab.sh fault stable clear                 # wait until healthy again before the next fault
-sh lab.sh fault canary status=503            # /health still 200
-for i in $(seq 1 8); do curl -sS -o /dev/null -w '%{http_code}\n' "$base/echo/outlier"; done
-sh lab.sh admin '/stats?filter=health_check\.|outlier_detection\.'
-sh lab.sh admin /clusters                    # look for failed_outlier_check on canary
-sh lab.sh fault canary clear                 # watch the ejection expire and traffic return
+mkdir -p configs/lab4
+sh lab.sh up stable canary
+sh lab.sh fault stable clear
+sh lab.sh fault canary clear
+curl -fsS http://127.0.0.1:18081/health
+curl -fsS http://127.0.0.1:18082/health
 ```
 
-Next run `sh lab.sh fault stable delay_ms=1500` and `seq 1 12 | xargs -P 12 -n 1 sh -c 'curl -sS -o /dev/null -w "%{http_code} %{time_total}\n" "http://127.0.0.1:8080/echo/pressure?i=$1"' sh`. Look for fast `503`s with `UO` and `cluster.pressure.upstream_rq_pending_overflow`; slower requests got a connection or queued. Raise `max_pending_requests` to 4, rerun with a route timeout long enough to finish the queue, and compare. In HTTP/1.1, the connection/pending limits can trigger first; switch to an HTTP/2 app (Lab 9) to isolate the active-request cap. `max_retries` is a cluster-wide limit on **concurrent retries**, not a route's retry count.
+`healthy=false` fails `/health` only; setting `status=503` fails ordinary requests only. Neither setting stops the fixture.
 
-Finally clear the delay and set both `healthy=false` (application responses still `200`). Wait for both active health flags. With panic disabled, expect `503` no healthy upstream. Change `healthy_panic_threshold.value` to `50`, rerun, wait until both hosts are marked unhealthy again, then check whether traffic reaches them and `lb_healthy_panic` increments. Panic behavior also depends on `fail_traffic_on_panic`. Clear both faults. Explain why ejecting every degraded host is not always an availability improvement.
+### 2. Prepare your Envoy configuration
+
+Create `configs/lab4/envoy.yaml` from your Lab 1 baseline. Meet these conditions:
+
+1. Exclude a host shortly after active HTTP probes to `/health` fail; once it recovers, serve requests from it again.
+2. Eject a host for about five seconds after two consecutive application `503`s even if its health endpoint is still healthy. Permit one host to be ejected and explain how active probes affect recovery.
+3. Keep the pressure test separate: send `/echo/pressure` to an HTTP/1.1 cluster containing only `stable:8080`. Give it one connection and at most one waiting request initially. Decide which settings govern active requests and concurrent retries and why they aren't the same as a route's retry count.
+
+Leave panic routing disabled initially. Consult [health checking](https://www.envoyproxy.io/docs/envoy/v1.40.2/intro/arch_overview/upstream/health_checking.html), [outlier detection](https://www.envoyproxy.io/docs/envoy/v1.40.2/intro/arch_overview/upstream/outlier.html), and [circuit breaking](https://www.envoyproxy.io/docs/envoy/v1.40.2/intro/arch_overview/upstream/circuit_breaking.html).
+
+#### Check your work
+
+```sh
+sh lab.sh run configs/lab4/envoy.yaml
+base=http://127.0.0.1:8080
+sh lab.sh fault stable healthy=false
+curl -i http://127.0.0.1:18081/health
+sh lab.sh admin /clusters
+```
+
+Wait for stable to fail its active health check. Clear it with `sh lab.sh fault stable clear` and wait for recovery before testing passive ejection:
+
+```sh
+sh lab.sh fault canary status=503
+for i in $(seq 1 8); do curl -sS -o /dev/null -w '%{http_code}\n' "$base/echo/outlier"; done
+sh lab.sh admin '/stats?filter=health_check\.|outlier_detection\.'
+sh lab.sh admin /clusters
+sh lab.sh fault canary clear
+```
+
+Identify the distinct active-health and outlier flags, and verify canary re-enters after ejection. Then run the pressure test:
+
+```sh
+sh lab.sh fault stable delay_ms=1500
+seq 1 12 | xargs -P 12 -n 1 sh -c 'curl -sS -o /dev/null -w "%{http_code} %{time_total}\n" "http://127.0.0.1:8080/echo/pressure?i=$1"' sh
+sh lab.sh admin '/stats?filter=upstream_rq_pending_overflow'
+```
+
+Fast `503`s with `UO` are overflows; slower results used a connection or queued. Repeat with room for four queued requests and a route deadline long enough to finish the queue. Clear the delay, fail `/health` on both hosts, and compare panic disabled with a 50% panic threshold. Record what happens to traffic and `lb_healthy_panic`, then clear both faults again.
 
 ## Lab 11 — Observability and incident diagnosis
 
-**Goal:** Identify the failing layer from Envoy evidence before opening backend logs. Start with the Lab 1, 4, 7, and 8 configurations. Save a separate copy for each experiment and inject **one fault at a time**.
+**Goal:** Identify the failing layer from Envoy evidence before opening backend logs.
 
-Use a stdout `typed_json_format` under the HCM access log. Start with this field set; use the [formatter reference](https://www.envoyproxy.io/docs/envoy/v1.40.2/configuration/advanced/substitution_formatter.html) to interpret missing values and add TLS/method/byte fields:
+### 1. Set up the lab
 
-```yaml
-log_format:
-  typed_json_format:
-    ts: '%START_TIME%'
-    request_id: '%REQ(X-REQUEST-ID)%'
-    authority: '%REQ(:AUTHORITY)%'
-    method: '%REQ(:METHOD)%'
-    path: '%REQ(:PATH)%'
-    protocol: '%PROTOCOL%'
-    route: '%ROUTE_NAME%'
-    code: '%RESPONSE_CODE%'
-    flags: '%RESPONSE_FLAGS%'
-    details: '%RESPONSE_CODE_DETAILS%'
-    termination: '%CONNECTION_TERMINATION_DETAILS%'
-    rx_bytes: '%BYTES_RECEIVED%'
-    tx_bytes: '%BYTES_SENT%'
-    duration_ms: '%DURATION%'
-    upstream_ms: '%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%'
-    cluster: '%UPSTREAM_CLUSTER%'
-    host: '%UPSTREAM_HOST%'
-    attempts: '%UPSTREAM_REQUEST_ATTEMPT_COUNT%'
-    sni: '%REQUESTED_SERVER_NAME%'
-    downstream_tls: '%DOWNSTREAM_TLS_VERSION%'
-    upstream_tls: '%UPSTREAM_TLS_VERSION%'
-    transport_failure: '%UPSTREAM_TRANSPORT_FAILURE_REASON%'
+```sh
+mkdir -p configs/lab11
+sh lab.sh up stable canary
+sh lab.sh fault stable clear
+sh lab.sh fault canary clear
 ```
 
-| Incident | Repeatable trigger | Evidence to look for |
+Reuse the fixture setup in Labs 7 and 8 for TLS and auth faults. Prometheus runs in the primary Envoy's network namespace; start it only after deploying an Envoy. The optional `otel` fixture listens on `otel:4317` and prints received traces.
+
+### 2. Prepare your Envoy configuration
+
+Write `configs/lab11/envoy.yaml` using your Lab 1 config and build a structured JSON access log. Include timestamp, request ID, authority, method, path, protocol, route, HTTP status, flags and response details, bytes, timings, upstream cluster, host and attempt count. Add the downstream/upstream TLS evidence needed to distinguish a handshake failure from an application error. Use the [formatter reference](https://www.envoyproxy.io/docs/envoy/v1.40.2/configuration/advanced/substitution_formatter.html). Apply your log design to copies of your Lab 3, 4, 7 and 8 configs under `configs/lab11/` where needed.
+
+#### Check your work
+
+Inject one failure at a time:
+
+| Incident | Trigger | Evidence to look for |
 |---|---|---|
 | No matching route | Lab 1: GET `/missing` | Local `404`, `NR`, no upstream |
 | No healthy upstream | Lab 4: both `healthy=false`, panic disabled | `503`, `UH`, failed active health flags on resolved hosts |
-| DNS failure | Lab 1: put `not-a-lab-service.invalid` in both endpoint addresses and run | DNS update failures and no resolved hosts, not active health failure |
-| Connection refusal | Lab 1: use `stable:8089` for the only endpoint | `503`, upstream connection failure (`UF`), resolved address present |
-| TLS validation failure | Lab 7: require the wrong **SAN** but keep correct SNI and CA | Upstream TLS transport failure, not DNS or HTTP policy |
-| Upstream reset | Lab 1: `reset=true` on both backends, no retry | `503`, reset/disconnect before response headers; compare reset counter with connection failure |
+| DNS failure | Lab 1: use `not-a-lab-service.invalid` for both endpoint addresses | DNS update failures and no resolved hosts, not active health failure |
+| Connection refusal | Lab 1: use `stable:8089` as the only upstream | `503`, `UF`, resolved address present |
+| TLS verification failure | Lab 7: require the wrong SAN but keep correct SNI and CA | Upstream TLS transport failure, not DNS or HTTP policy |
+| Upstream reset | Lab 1: `reset=true` on both backends, no retry | `503`, reset/disconnect before response headers |
 | Route timeout | Lab 3: both `delay_ms=3000`, GET `/echo/deadline` | `504`, `UT`, latency near 2 s |
-| Circuit-breaker overflow | Lab 4: run the pressure burst with small limits | `503`, `UO`, overflow counter |
-| Authorization denial | Lab 8: valid JWT without admin permission | `403`, ext_authz denied counter, no app hit |
+| Circuit-breaker overflow | Lab 4: burst against the pressure route | `503`, `UO`, overflow counter |
+| Authorization denial | Lab 8: valid JWT without admin permission | `403`, authorization-denied counter, no app hit |
 | Rate-limit rejection | Lab 8: exceed a route's local limit | `429`, rate-limit flag/detail/counter, no app hit |
 
-Record the client status, log flags/details, counter delta, cluster state and smallest corrective change for each. Compare an actual backend `503` (`via_upstream`) with the Envoy-generated ones. `sh lab.sh admin /stats/prometheus` shows the Prometheus exposition; to scrape it without publishing admin, run:
+Record the status, log flags/details, counter delta, cluster state and smallest corrective change. Compare a backend `503` (`via_upstream`) with the Envoy-generated ones. Clear each fault before moving on.
 
 ```sh
+sh lab.sh run configs/lab11/envoy.yaml
+sh lab.sh admin /stats/prometheus
 sh lab.sh up prometheus
 sh lab.sh compose exec -T prometheus wget -qO- 'http://127.0.0.1:9090/api/v1/query?query=up' | jq '.data.result'
 ```
 
-After the first scrape interval the `envoy` target should report `1`. Stop the scraper with `sh lab.sh compose rm -sf prometheus` before replacing Envoy with `run`, then start it again to join the new namespace. For tracing, `sh lab.sh up otel` starts a local collector; use the [capstone's tracer configuration](labs/capstone.md#1-assemble-compose) and compare trace spans with the request ID across sidecars.
+The `envoy` target should report `1` after the first scrape. Before replacing Envoy, stop and remove the scraper with `sh lab.sh compose rm -sf prometheus`; restart it to join the new namespace. Optionally, start `otel` with `sh lab.sh up otel` and design your own Envoy trace export using the [OpenTelemetry tracer reference](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/config/trace/v3/opentelemetry.proto.html). Correlate trace IDs across sidecars without logging credentials.
 
 ## What counts as done
 
