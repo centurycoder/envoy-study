@@ -36,11 +36,12 @@ admin() {
 
 validate() {
     [ -f "$1" ] || fail "Configuration not found: $1"
-    candidate=$(mktemp "$WORK/candidate.XXXXXX")
-    trap 'rm -f -- "$candidate"' 0
+    staging=$(mktemp -d "$WORK/check.XXXXXX")
+    candidate=$staging/envoy.yaml
+    trap 'rm -f -- "$candidate"; rmdir -- "$staging"' 0
     trap 'exit 1' HUP INT TERM
     cp -- "$1" "$candidate"
-    compose run --rm --no-deps -T envoy --mode validate -c "/etc/envoy/study/${candidate##*/}"
+    compose run --rm --no-deps -T envoy --mode validate -c "/etc/envoy/study/${candidate#"$WORK/"}"
 }
 
 command=${1:-help}
